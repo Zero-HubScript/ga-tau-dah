@@ -113,6 +113,35 @@ local plr = Player
 local playerGui = Player:WaitForChild("PlayerGui")
 
 --========================================
+-- MENU UTAMA: auto courier tidak boleh mulai selama menu masih terlihat
+--========================================
+local function isMainMenuVisible()
+    local mainMenu = playerGui:FindFirstChild("mainMenuSystem")
+    if not mainMenu then return false end
+    if mainMenu:IsA("LayerCollector") and not mainMenu.Enabled then return false end
+
+    local function chainVisible(object)
+        local node = object
+        while node and node ~= mainMenu do
+            if node:IsA("GuiObject") and not node.Visible then return false end
+            node = node.Parent
+        end
+        return true
+    end
+
+    local baseFrame = mainMenu:FindFirstChild("baseFrame")
+    if baseFrame then
+        return chainVisible(baseFrame)
+    end
+    for _, descendant in ipairs(mainMenu:GetDescendants()) do
+        if descendant:IsA("GuiObject") and descendant.Visible and chainVisible(descendant) then
+            return true
+        end
+    end
+    return false
+end
+
+--========================================
 -- AUTO-EXEC SETELAH REJOIN (GITHUB)
 -- Upload file ini ke GitHub, lalu tempel raw URL di bawah.
 -- Setelah teleport, script mengambil ulang file ini dari URL tersebut.
@@ -896,6 +925,11 @@ end
 
 local function StartCourier()
     if isRunningCourier then return end
+    if isMainMenuVisible() then
+        SetStatus("Main menu still open - courier not started")
+        warn("[DDS Courier] StartCourier dibatalkan: menu utama masih terlihat.")
+        return
+    end
     isRunningCourier = true
     lastDeliveryAt = os.time()
     getgenv().AutoCourierEnabled = true
@@ -4458,11 +4492,15 @@ local function ClickButton(button)
 end
 
 local function waitForMenuAndDeploy(timeout)
+    if not isMainMenuVisible() then return true end
     local deadline = tick() + (timeout or 60)
+    local attempted = false
     repeat
+        if not isMainMenuVisible() then return true end
         local mainMenu = playerGui:FindFirstChild("mainMenuSystem")
         local baseFrame = mainMenu and mainMenu:FindFirstChild("baseFrame")
-        if baseFrame and baseFrame.Visible then
+        if baseFrame and baseFrame.Visible and not attempted then
+            attempted = true
             local applySelect = baseFrame:FindFirstChild("applySelect", true)
             if applySelect then
                 ClickButton(applySelect)
@@ -4470,7 +4508,7 @@ local function waitForMenuAndDeploy(timeout)
 
             local deploySelect = baseFrame:FindFirstChild("deploySelect", true)
             local deployWait = tick()
-            while (not deploySelect or not deploySelect.Visible) and (tick() - deployWait < 5) do
+            while (not deploySelect or not deploySelect.Visible) and (tick() - deployWait < 15) do
                 task.wait(0.2)
                 deploySelect = baseFrame:FindFirstChild("deploySelect", true)
             end
@@ -4478,24 +4516,42 @@ local function waitForMenuAndDeploy(timeout)
             if deploySelect then
                 ClickButton(deploySelect)
             end
-
-            local menuClose = tick()
-            while mainMenu and mainMenu.Enabled and baseFrame.Visible and (tick() - menuClose < 15) do
-                task.wait(0.5)
-            end
-            task.wait(2)
-            return true
         end
         task.wait(0.5)
     until tick() > deadline
-    return false
+    return not isMainMenuVisible()
 end
 
 task.spawn(function()
     if not ResumeRequested then return end
     task.wait(2)
-    waitForMenuAndDeploy(60)
+
+    -- Fase 1: beri waktu menu utama muncul setelah rejoin.
+    local appearDeadline = tick() + 60
+    while not isMainMenuVisible() and tick() < appearDeadline do
+        task.wait(0.5)
+    end
+
+    -- Fase 2: selama menu masih terlihat, klik Apply/Deploy dan JANGAN mulai courier.
+    while isMainMenuVisible() do
+        SetStatus("Waiting for main menu...")
+        waitForMenuAndDeploy(60)
+    end
+
+    -- Fase 3: pastikan menu tidak muncul lagi sesaat sebelum start.
     task.wait(2)
+    if isMainMenuVisible() then
+        SetStatus("Waiting for main menu...")
+        while isMainMenuVisible() do
+            waitForMenuAndDeploy(60)
+        end
+    end
+
+    if isMainMenuVisible() then
+        warn("[DDS Courier] Auto courier tidak dimulai: menu utama masih terlihat.")
+        return
+    end
+
     if not isRunningCourier then
         StartCourier()
     end
