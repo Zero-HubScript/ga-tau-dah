@@ -112,6 +112,20 @@ local Player = Players.LocalPlayer
 local plr = Player
 local playerGui = Player:WaitForChild("PlayerGui")
 
+--========================================
+-- AUTO-EXEC SETELAH REJOIN (GITHUB)
+-- Upload file ini ke GitHub, lalu tempel raw URL di bawah.
+-- Setelah teleport, script mengambil ulang file ini dari URL tersebut.
+-- Kalau URL berubah, cukup ganti string di bawah.
+--========================================
+local REJOIN_SCRIPT_URL = "https://raw.githubusercontent.com/Zero-HubScript/ga-tau-dah/refs/heads/main/Courier%20-%20DDS.lua"
+if type(getgenv().DDSC_ScriptUrl) == "string" and getgenv().DDSC_ScriptUrl ~= "" then
+    REJOIN_SCRIPT_URL = getgenv().DDSC_ScriptUrl
+end
+if REJOIN_SCRIPT_URL == "" then
+    warn("[DDS Courier] REJOIN_SCRIPT_URL kosong - auto-exec setelah rejoin tidak akan jalan.")
+end
+
 if getgenv().DDSC_Connections then
     for _, conn in ipairs(getgenv().DDSC_Connections) do pcall(function() conn:Disconnect() end) end
     table.clear(getgenv().DDSC_Connections)
@@ -120,6 +134,8 @@ else
 end
 
 local isRunningCourier = false
+local isRejoining = false
+local lastDeliveryAt = 0
 local connections = {}
 local courierStartTime = nil
 local NeedJobRefresh = false
@@ -130,8 +146,111 @@ getgenv().AutoCourierConfig = {
     WalkTimeout = 10,
     TargetOffset = 15,
     LoopDelay = 1,
-    PostDeliveryDelay = 3
+    PostDeliveryDelay = 3,
+    RejoinEnabled = true,
+    RejoinTimeout = 3
 }
+
+local CONFIG_LIMITS = {
+    TeleportSpeed = { 50, 1000, 500 },
+    WalkTimeout = { 3, 60, 10 },
+    TargetOffset = { 5, 60, 15 },
+    LoopDelay = { 0.2, 10, 1 },
+    PostDeliveryDelay = { 0, 30, 3 },
+    RejoinTimeout = { 2, 30, 3 },
+}
+
+local function getConfigValue(key)
+    local value = getgenv().AutoCourierConfig[key]
+    if type(value) == "table" then value = value.min or value.max or 0 end
+    return value
+end
+
+local function setConfigValue(key, value)
+    local limit = CONFIG_LIMITS[key]
+    local number = tonumber(value)
+    if not limit or not number then return getConfigValue(key) end
+    number = math.clamp(number, limit[1], limit[2])
+    getgenv().AutoCourierConfig[key] = number
+    return number
+end
+
+local REJOIN_STATE_FILE = "DDSCourier_state.json"
+local REJOIN_COOLDOWN = 120
+local REJOIN_MAX_PER_HOUR = 3
+local REJOIN_RESUME_TTL = 900
+
+local function rejoinJsonEncode(value)
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(value) end)
+    return ok and type(encoded) == "string" and encoded or nil
+end
+
+local function rejoinJsonDecode(raw)
+    local ok, value = pcall(function() return HttpService:JSONDecode(raw) end)
+    return ok and type(value) == "table" and value or nil
+end
+
+local function readStateFile()
+    if type(readfile) ~= "function" or type(isfile) ~= "function" then return nil end
+    local existsOk, exists = pcall(isfile, REJOIN_STATE_FILE)
+    if not existsOk or not exists then return nil end
+    local ok, raw = pcall(readfile, REJOIN_STATE_FILE)
+    if not ok or type(raw) ~= "string" or raw == "" then return nil end
+    return rejoinJsonDecode(raw)
+end
+
+local function writeStateFile(state)
+    if type(writefile) ~= "function" then return false end
+    local encoded = rejoinJsonEncode(state)
+    if not encoded then return false end
+    return pcall(writefile, REJOIN_STATE_FILE, encoded) == true
+end
+
+local function getRejoinTimeoutSeconds(cfg)
+    local minutes = tonumber(cfg and cfg.RejoinTimeout) or 3
+    return math.clamp(minutes, 2, 30) * 60
+end
+
+local function shouldRejoinNow(now, lastDeliveryAt, cfg)
+    if type(cfg) ~= "table" or cfg.RejoinEnabled == false then return false end
+    if type(lastDeliveryAt) ~= "number" or lastDeliveryAt <= 0 then return false end
+    return (now - lastDeliveryAt) >= getRejoinTimeoutSeconds(cfg)
+end
+
+local function canRejoinNow(now, lastAt, history)
+    local recent = {}
+    for _, t in ipairs(history or {}) do
+        if type(t) == "number" and (now - t) < 3600 then
+            table.insert(recent, t)
+        end
+    end
+    if type(lastAt) == "number" and lastAt > 0 and (now - lastAt) < REJOIN_COOLDOWN then
+        return false, "cooldown", recent
+    end
+    if #recent >= REJOIN_MAX_PER_HOUR then
+        return false, "limit", recent
+    end
+    return true, "ok", recent
+end
+
+local function resumeStateValid(state, now)
+    if type(state) ~= "table" or state.resume ~= true then return false end
+    local savedAt = tonumber(state.savedAt) or 0
+    return savedAt > 0 and (now - savedAt) <= REJOIN_RESUME_TTL
+end
+
+local LoadedState = readStateFile()
+local ResumeRequested = resumeStateValid(LoadedState, os.time())
+
+if type(LoadedState) == "table" and type(LoadedState.config) == "table" then
+    for key, value in pairs(LoadedState.config) do
+        if key == "RejoinEnabled" then
+            getgenv().AutoCourierConfig.RejoinEnabled = value == true
+        else
+            setConfigValue(key, value)
+        end
+    end
+end
 
 local jobEvent = ReplicatedStorage:WaitForChild("JobEvents", 10) and ReplicatedStorage.JobEvents:WaitForChild("TeamChangeRequest", 10)
 local Livrason = Workspace:WaitForChild("Livrason", 10)
@@ -162,6 +281,72 @@ getgenv().DDS_Stats = getgenv().DDS_Stats or {
     TotalEarned = 0,
     FarmType = "Courier"
 }
+
+local RejoinHistory = {}
+local LastRejoinAt = 0
+local LastRejoinReason = ""
+
+if type(LoadedState) == "table" then
+    if type(LoadedState.stats) == "table" then
+        local st = LoadedState.stats
+        getgenv().DDS_Stats.StartTime = tonumber(st.StartTime) or getgenv().DDS_Stats.StartTime
+        getgenv().DDS_Stats.TotalEarned = tonumber(st.TotalEarned) or getgenv().DDS_Stats.TotalEarned
+        getgenv().DDS_Stats.FarmType = type(st.FarmType) == "string" and st.FarmType or getgenv().DDS_Stats.FarmType
+        getgenv().DDS_Stats.RejoinTime = tonumber(st.RejoinTime) or getgenv().DDS_Stats.RejoinTime
+    end
+    if type(LoadedState.session) == "table" then
+        SessionTotalEarned = tonumber(LoadedState.session.earned) or 0
+        CourierDelivered = tonumber(LoadedState.session.delivered) or 0
+        CourierRatePerHour = tonumber(LoadedState.session.rate) or 0
+    end
+    if type(LoadedState.rejoin) == "table" then
+        if type(LoadedState.rejoin.history) == "table" then
+            RejoinHistory = LoadedState.rejoin.history
+        end
+        LastRejoinAt = tonumber(LoadedState.rejoin.lastAt) or 0
+    end
+end
+
+local function saveState(resume)
+    local cfg = getgenv().AutoCourierConfig or {}
+    local webhook = getgenv().DDSC_Webhook or {}
+    local stats = getgenv().DDS_Stats or {}
+    return writeStateFile({
+        version = 1,
+        resume = resume == true,
+        savedAt = os.time(),
+        config = {
+            TeleportSpeed = cfg.TeleportSpeed,
+            WalkTimeout = cfg.WalkTimeout,
+            TargetOffset = cfg.TargetOffset,
+            LoopDelay = cfg.LoopDelay,
+            PostDeliveryDelay = cfg.PostDeliveryDelay,
+            RejoinEnabled = cfg.RejoinEnabled ~= false,
+            RejoinTimeout = cfg.RejoinTimeout or 3,
+        },
+        webhook = {
+            url = type(webhook.url) == "string" and webhook.url or "",
+            enabled = webhook.enabled == true,
+            kickEnabled = webhook.kickEnabled ~= false,
+        },
+        rejoin = {
+            history = RejoinHistory,
+            lastAt = LastRejoinAt,
+            reason = LastRejoinReason or "",
+        },
+        stats = {
+            StartTime = stats.StartTime,
+            TotalEarned = stats.TotalEarned,
+            FarmType = stats.FarmType,
+            RejoinTime = resume == true and os.time() or stats.RejoinTime,
+        },
+        session = {
+            earned = SessionTotalEarned,
+            delivered = CourierDelivered,
+            rate = CourierRatePerHour,
+        },
+    })
+end
 
 --========================================
 -- HELPER FUNCTIONS
@@ -712,6 +897,7 @@ end
 local function StartCourier()
     if isRunningCourier then return end
     isRunningCourier = true
+    lastDeliveryAt = os.time()
     getgenv().AutoCourierEnabled = true
     CourierGained = 0
     NeedJobRefresh = false
@@ -850,6 +1036,7 @@ local function StartCourier()
 
                         local elapsed = courierStartTime and math.max(0, os.time() - courierStartTime) or 0
                         CourierRatePerHour = elapsed > 0 and math.floor(SessionTotalEarned / (elapsed / 3600)) or 0
+                        lastDeliveryAt = os.time()
                     end
                 end
 
@@ -871,6 +1058,7 @@ end
 local function StopCourier()
     isRunningCourier = false
     getgenv().AutoCourierEnabled = false
+    pcall(function() saveState(false) end)
     for _, conn in ipairs(connections) do
         pcall(function() conn:Disconnect() end)
     end
@@ -984,6 +1172,20 @@ end
 if type(WebhookState.url) ~= "string" then WebhookState.url = "" end
 WebhookState.enabled = WebhookState.enabled == true
 WebhookState.kickEnabled = WebhookState.kickEnabled ~= false
+
+if type(LoadedState) == "table" and type(LoadedState.webhook) == "table" then
+    local savedWebhook = LoadedState.webhook
+    if type(savedWebhook.url) == "string" then
+        WebhookState.url = savedWebhook.url
+    end
+    WebhookState.enabled = savedWebhook.enabled == true
+    WebhookState.kickEnabled = savedWebhook.kickEnabled ~= false
+end
+
+if ResumeRequested then
+    LoadedState.resume = false
+    saveState(false)
+end
 
 local WEBHOOK_RUN_ID = tostring(os.clock()) .. ":" .. tostring(math.random(1, 1000000))
 getgenv().DDSC_WebhookRunId = WEBHOOK_RUN_ID
@@ -1142,6 +1344,247 @@ task.spawn(function()
         table.insert(getgenv().DDSC_Connections, conn)
     end)
 end)
+
+local function getRejoinQueueFunction()
+    local fn = queue_on_teleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+        or (getgenv() and getgenv().queue_on_teleport)
+        or (getgenv() and getgenv().queueonteleport)
+    if type(fn) == "function" then return fn end
+    return nil
+end
+
+local function buildRejoinQueuePayload(url)
+    return string.format([[
+task.spawn(function()
+    if not game:IsLoaded() then game.Loaded:Wait() end
+    task.wait(1)
+    if getgenv().__DDSC_QueuedExec == game.JobId then return end
+    getgenv().__DDSC_QueuedExec = game.JobId
+    local ok, err = pcall(function()
+        local url = %q
+        local sep = string.find(url, "?", 1, true) and "&" or "?"
+        local fullUrl = url .. sep .. "t=" .. tostring(os.time())
+        local source
+        local okHttp, fetched = pcall(function() return game:HttpGet(fullUrl, true) end)
+        if okHttp and type(fetched) == "string" then
+            source = fetched
+        else
+            source = game:HttpGet(fullUrl)
+        end
+        if type(source) ~= "string" or source == "" then error("HTTP kosong") end
+        if not string.find(source, "DDSC_RejoinNow", 1, true) then
+            warn("[DDS Courier] File GitHub masih versi lama (tanpa rejoin). Upload ulang Courier - DDS.lua yang baru.")
+        end
+        local chunk = loadstring(source)
+        if type(chunk) ~= "function" then error("loadstring gagal") end
+        chunk()
+    end)
+    if not ok then
+        getgenv().__DDSC_QueuedExec = nil
+        warn("[DDS Courier] auto-exec setelah rejoin gagal: " .. tostring(err))
+    end
+end)
+]], url)
+end
+
+local function queueRejoinAutoExec()
+    local queueFn = getRejoinQueueFunction()
+    if not queueFn then
+        warn("[DDS Courier] queue_on_teleport tidak tersedia - auto-exec setelah rejoin tidak bisa.")
+        return false
+    end
+
+    local ok, err
+    if type(REJOIN_SCRIPT_URL) == "string" and REJOIN_SCRIPT_URL ~= "" then
+        ok, err = pcall(queueFn, buildRejoinQueuePayload(REJOIN_SCRIPT_URL))
+    else
+        local source = type(getgenv().DDSC_Source) == "string" and getgenv().DDSC_Source or nil
+        if not source and type(readfile) == "function" and type(isfile) == "function" then
+            for _, path in ipairs({ "Courier - DDS.lua", "Courier-DDS.lua", "workspace/Courier - DDS.lua" }) do
+                local existsOk, exists = pcall(isfile, path)
+                if existsOk and exists then
+                    local readOk, raw = pcall(readfile, path)
+                    if readOk and type(raw) == "string" and raw ~= "" then
+                        source = raw
+                        break
+                    end
+                end
+            end
+        end
+        if not source then
+            warn("[DDS Courier] REJOIN_SCRIPT_URL kosong dan source lokal tidak ditemukan.")
+            return false
+        end
+        local wrapped = string.format(
+            "task.spawn(function() if not game:IsLoaded() then game.Loaded:Wait() end; task.wait(1); local f=loadstring(%q); if f then f() end end)",
+            source
+        )
+        ok, err = pcall(queueFn, wrapped)
+    end
+
+    if not ok then
+        warn("[DDS Courier] queue_on_teleport gagal: " .. tostring(err))
+        return false
+    end
+    return true
+end
+
+local rejoinQueueHookArmed = false
+
+local function armRejoinQueueOnTeleport()
+    if rejoinQueueHookArmed then return end
+    rejoinQueueHookArmed = true
+    local conn
+    local ok = pcall(function()
+        conn = Player.OnTeleport:Connect(function()
+            pcall(queueRejoinAutoExec)
+            rejoinQueueHookArmed = false
+            if conn then
+                pcall(function() conn:Disconnect() end)
+                conn = nil
+            end
+        end)
+    end)
+    if not ok then rejoinQueueHookArmed = false end
+end
+
+local function sendRejoinWebhook(message)
+    if WebhookState.enabled ~= true then return false, "Webhook nonaktif" end
+    local st = webhookReadStats()
+    return webhookRequest({
+        title = "DDS Courier - Rejoin Otomatis",
+        color = 16496676,
+        fields = {
+            { name = "Alasan", value = tostring(message or "Macet"), inline = false },
+            { name = "Fase", value = tostring(st.phase or "Idle"), inline = true },
+            { name = "Pesanan", value = tostring(st.orders or 0), inline = true },
+            { name = "Pendapatan sesi", value = formatMoney(st.total or 0), inline = true },
+            { name = "Saldo", value = formatMoney(st.wallet or 0), inline = true },
+        },
+        footer = { text = "DDS Courier" },
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    }, "rejoin")
+end
+
+function RejoinPrivateServer(statusMessage, force)
+    if isRejoining then return false end
+    local cfg = getgenv().AutoCourierConfig
+    if force ~= true and type(cfg) == "table" and cfg.RejoinEnabled == false then
+        SetStatus("Stuck Detected, Resetting...")
+        local char = Player.Character
+        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+        if humanoid then humanoid.Health = 0 end
+        return false
+    end
+    local now = os.time()
+    local allowed, reason, recent = canRejoinNow(now, LastRejoinAt, RejoinHistory)
+    if not allowed and force ~= true then
+        SetStatus(reason == "cooldown" and "Rejoin ditunda (cooldown)" or "Rejoin ditunda (batas per jam)")
+        return false
+    end
+
+    isRejoining = true
+    LastRejoinReason = tostring(statusMessage or "Macet, rejoin...")
+    RejoinHistory = recent
+    table.insert(RejoinHistory, now)
+    LastRejoinAt = now
+    SetStatus(LastRejoinReason)
+    if queueRejoinAutoExec() then
+        armRejoinQueueOnTeleport()
+    else
+        LastRejoinReason = LastRejoinReason .. " | auto-exec OFF"
+        SetStatus(LastRejoinReason)
+    end
+    saveState(true)
+    pcall(function() sendRejoinWebhook(LastRejoinReason) end)
+
+    task.spawn(function()
+        local startJob = game.JobId
+        local joined = false
+        pcall(function()
+            local pse = ReplicatedStorage:FindFirstChild("PrivateServerEvents")
+            if not pse then return end
+            local createRemote = pse:FindFirstChild("CreatePrivateServer")
+            local joinRemote = pse:FindFirstChild("JoinPrivateServer")
+            if not createRemote or not joinRemote then return end
+
+            createRemote:FireServer(tostring(game.PlaceId))
+            task.wait(3)
+
+            local code = ""
+            local getCode = pse:FindFirstChild("GetCurrentCode")
+            if getCode then
+                local conn = getCode.OnClientEvent:Connect(function(c) code = tostring(c) end)
+                getCode:FireServer()
+                local waited = 0
+                while code == "" and waited < 5 do
+                    task.wait(1)
+                    waited = waited + 1
+                end
+                conn:Disconnect()
+            end
+            if code ~= "" and code ~= "nil" then
+                joinRemote:FireServer(code)
+                joined = true
+            end
+        end)
+
+        local waited = 0
+        while joined and game.JobId == startJob and waited < 20 do
+            task.wait(1)
+            waited = waited + 1
+        end
+        if joined and game.JobId ~= startJob then return end
+
+        local fallback = false
+        pcall(function()
+            if game.PrivateServerId ~= "" then
+                game:GetService("TeleportService"):TeleportToPrivateServer(
+                    game.PlaceId,
+                    game.PrivateServerId,
+                    { Player }
+                )
+                fallback = true
+            end
+        end)
+        if fallback then
+            waited = 0
+            while game.JobId == startJob and waited < 20 do
+                task.wait(1)
+                waited = waited + 1
+            end
+            if game.JobId ~= startJob then return end
+        end
+
+        isRejoining = false
+        lastDeliveryAt = os.time()
+        SetStatus("Rejoin gagal")
+    end)
+
+    return true
+end
+
+local REJOIN_RUN_ID = tostring(os.clock()) .. ":" .. tostring(math.random(1, 1000000))
+getgenv().DDSC_RejoinRunId = REJOIN_RUN_ID
+
+task.spawn(function()
+    while getgenv().DDSC_RejoinRunId == REJOIN_RUN_ID do
+        task.wait(5)
+        if getgenv().DDSC_RejoinRunId ~= REJOIN_RUN_ID then break end
+        if isRunningCourier and not isRejoining then
+            if shouldRejoinNow(os.time(), lastDeliveryAt, getgenv().AutoCourierConfig) then
+                local minutes = math.floor(getRejoinTimeoutSeconds(getgenv().AutoCourierConfig) / 60)
+                RejoinPrivateServer(string.format("Macet %d menit, rejoin...", minutes))
+            end
+        end
+    end
+end)
+
+getgenv().DDSC_RejoinNow = function(reason)
+    return RejoinPrivateServer(reason or "Tes rejoin manual", true)
+end
 
 local function mountDashboard(bridge)
 	local FONT = Enum.Font.Gotham
@@ -2887,7 +3330,7 @@ local function mountDashboard(bridge)
 	end
 
 	local function buildCourierPage()
-		local page = newPage(776)
+		local page = newPage(968)
 		pageMeta[#pageMeta + 1] = {
 			title = "Courier",
 			subtitle = "Kontrol auto courier",
@@ -3034,8 +3477,36 @@ local function mountDashboard(bridge)
 		numberField(tuneList, 4, "Jeda loop", "Detik jeda antar siklus (0.2-10)", "LoopDelay", 0.2, 1)
 		numberField(tuneList, 5, "Jeda kirim", "Detik jeda setelah pengiriman (0-30)", "PostDeliveryDelay", 1, 0)
 
-		local _, webhookList = sectionCard(col, {
+		local _, rejoinList = sectionCard(col, {
 			order = 3,
+			size = UDim2.new(1, 0, 0, 176),
+			title = "Pemulihan otomatis",
+			desc = "Rejoin private server saat courier macet",
+		})
+
+		toggleRow(
+			rejoinList,
+			1,
+			"Rejoin saat macet",
+			"Aktifkan watchdog pengiriman",
+			getgenv().AutoCourierConfig.RejoinEnabled ~= false,
+			function(on)
+				getgenv().AutoCourierConfig.RejoinEnabled = on
+			end
+		)
+
+		numberField(
+			rejoinList,
+			2,
+			"Batas macet",
+			"Menit tanpa pendapatan sebelum rejoin (2-30)",
+			"RejoinTimeout",
+			1,
+			0
+		)
+
+		local _, webhookList = sectionCard(col, {
+			order = 4,
 			size = UDim2.new(1, 0, 0, 336),
 			title = "Discord Webhook",
 			desc = "Status otomatis & alert saat terputus",
@@ -3921,29 +4392,6 @@ local function mountDashboard(bridge)
 	}
 end
 
-local CONFIG_LIMITS = {
-    TeleportSpeed = { 50, 1000, 500 },
-    WalkTimeout = { 3, 60, 10 },
-    TargetOffset = { 5, 60, 15 },
-    LoopDelay = { 0.2, 10, 1 },
-    PostDeliveryDelay = { 0, 30, 3 },
-}
-
-local function getConfigValue(key)
-    local value = getgenv().AutoCourierConfig[key]
-    if type(value) == "table" then value = value.min or value.max or 0 end
-    return value
-end
-
-local function setConfigValue(key, value)
-    local limit = CONFIG_LIMITS[key]
-    local number = tonumber(value)
-    if not limit or not number then return getConfigValue(key) end
-    number = math.clamp(number, limit[1], limit[2])
-    getgenv().AutoCourierConfig[key] = number
-    return number
-end
-
 getgenv().DDSC_OpenUI = mountDashboard({
     isRunning = function() return isRunningCourier == true end,
     setRunning = function(on)
@@ -3971,3 +4419,84 @@ getgenv().DDSC_OpenUI = mountDashboard({
         }
     end,
 })
+
+local function ClickButton(button)
+    if not button then return false end
+    local lastPos = button.AbsolutePosition
+    local startWait = tick()
+    while tick() - startWait < 3 do
+        task.wait(0.05)
+        local curPos = button.AbsolutePosition
+        if curPos == lastPos and button.AbsoluteSize.X > 0 then break end
+        lastPos = curPos
+    end
+    task.wait(0.1)
+
+    local success = false
+    pcall(function()
+        local GuiService = game:GetService("GuiService")
+        local VirtualInputManager = game:GetService("VirtualInputManager")
+        local oldSelected = GuiService.SelectedObject
+        GuiService.SelectedObject = button
+        task.wait(0.1)
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+        task.wait(0.05)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+        task.wait(0.1)
+        GuiService.SelectedObject = oldSelected
+        success = true
+    end)
+
+    if not success and firesignal then
+        pcall(function() firesignal(button.MouseButton1Down) end)
+        task.wait(0.05)
+        pcall(function() firesignal(button.MouseButton1Up) end)
+        pcall(function() firesignal(button.MouseButton1Click) end)
+        pcall(function() firesignal(button.Activated) end)
+    end
+    return success
+end
+
+local function waitForMenuAndDeploy(timeout)
+    local deadline = tick() + (timeout or 60)
+    repeat
+        local mainMenu = playerGui:FindFirstChild("mainMenuSystem")
+        local baseFrame = mainMenu and mainMenu:FindFirstChild("baseFrame")
+        if baseFrame and baseFrame.Visible then
+            local applySelect = baseFrame:FindFirstChild("applySelect", true)
+            if applySelect then
+                ClickButton(applySelect)
+            end
+
+            local deploySelect = baseFrame:FindFirstChild("deploySelect", true)
+            local deployWait = tick()
+            while (not deploySelect or not deploySelect.Visible) and (tick() - deployWait < 5) do
+                task.wait(0.2)
+                deploySelect = baseFrame:FindFirstChild("deploySelect", true)
+            end
+            task.wait(1)
+            if deploySelect then
+                ClickButton(deploySelect)
+            end
+
+            local menuClose = tick()
+            while mainMenu and mainMenu.Enabled and baseFrame.Visible and (tick() - menuClose < 15) do
+                task.wait(0.5)
+            end
+            task.wait(2)
+            return true
+        end
+        task.wait(0.5)
+    until tick() > deadline
+    return false
+end
+
+task.spawn(function()
+    if not ResumeRequested then return end
+    task.wait(2)
+    waitForMenuAndDeploy(60)
+    task.wait(2)
+    if not isRunningCourier then
+        StartCourier()
+    end
+end)
