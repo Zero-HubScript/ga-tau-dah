@@ -309,25 +309,43 @@ local CourierDelivered = 0
 local AntiAFK = false
 local AntiAFKConnection = nil
 
+-- Stats hanya dipakai kalau script dieksekusi ulang dalam 3 menit setelah rejoin.
+-- Rejoin mencatat RejoinTime lewat saveState(true); execute setelah itu membaca stats.
+local STATS_REJOIN_TTL = 180
+local SavedRejoinAt = 0
+if type(LoadedState) == "table" and type(LoadedState.stats) == "table" then
+    SavedRejoinAt = tonumber(LoadedState.stats.RejoinTime) or 0
+end
+local StatsFreshFromRejoin = SavedRejoinAt > 0 and (os.time() - SavedRejoinAt) <= STATS_REJOIN_TTL
+
 getgenv().DDS_Stats = getgenv().DDS_Stats or {
     StartTime = nil,
     TotalEarned = 0,
     FarmType = "Courier"
 }
 
+if not StatsFreshFromRejoin then
+    getgenv().DDS_Stats.StartTime = nil
+    getgenv().DDS_Stats.TotalEarned = 0
+    getgenv().DDS_Stats.RejoinTime = nil
+    SessionTotalEarned = 0
+    CourierDelivered = 0
+    CourierRatePerHour = 0
+end
+
 local RejoinHistory = {}
 local LastRejoinAt = 0
 local LastRejoinReason = ""
 
 if type(LoadedState) == "table" then
-    if type(LoadedState.stats) == "table" then
+    if StatsFreshFromRejoin and type(LoadedState.stats) == "table" then
         local st = LoadedState.stats
         getgenv().DDS_Stats.StartTime = tonumber(st.StartTime) or getgenv().DDS_Stats.StartTime
         getgenv().DDS_Stats.TotalEarned = tonumber(st.TotalEarned) or getgenv().DDS_Stats.TotalEarned
         getgenv().DDS_Stats.FarmType = type(st.FarmType) == "string" and st.FarmType or getgenv().DDS_Stats.FarmType
         getgenv().DDS_Stats.RejoinTime = tonumber(st.RejoinTime) or getgenv().DDS_Stats.RejoinTime
     end
-    if type(LoadedState.session) == "table" then
+    if StatsFreshFromRejoin and type(LoadedState.session) == "table" then
         SessionTotalEarned = tonumber(LoadedState.session.earned) or 0
         CourierDelivered = tonumber(LoadedState.session.delivered) or 0
         CourierRatePerHour = tonumber(LoadedState.session.rate) or 0
@@ -942,14 +960,9 @@ local function StartCourier()
     local FarmType = "Courier"
     getgenv().DDS_Stats.FarmType = FarmType
 
-    local isRecentRejoin = false
-    if getgenv().DDS_Stats and (getgenv().DDS_Stats.RejoinTime or getgenv().DDS_Stats.LastSaveTime) and (os.time() - (getgenv().DDS_Stats.RejoinTime or getgenv().DDS_Stats.LastSaveTime)) <= 600 then
-        isRecentRejoin = true
-    end
-
-    if not isRecentRejoin or not getgenv().DDS_Stats.StartTime then
+    -- Stats dari rejoin hanya dipakai kalau execute masih dalam window 3 menit.
+    if not getgenv().DDS_Stats.StartTime then
         getgenv().DDS_Stats.StartTime = os.time()
-        getgenv().DDS_Stats.TotalEarned = 0
     end
 
     courierStartTime = getgenv().DDS_Stats.StartTime
