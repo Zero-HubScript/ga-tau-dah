@@ -163,6 +163,10 @@ else
 end
 
 local isRunningCourier = false
+local isStartPending = false
+local startPendingToken = 0
+local RequestStartCourier
+local menuDeployRunning = false
 local isRejoining = false
 local lastDeliveryAt = 0
 local connections = {}
@@ -1090,8 +1094,15 @@ local function StartCourier()
 end
 
 local function StopCourier()
+    local wasPending = isStartPending and not isRunningCourier
+    isStartPending = false
+    startPendingToken = startPendingToken + 1
     isRunningCourier = false
     getgenv().AutoCourierEnabled = false
+    if wasPending then
+        SetStatus("Idle")
+        return
+    end
     pcall(function() saveState(false) end)
     for _, conn in ipairs(connections) do
         pcall(function() conn:Disconnect() end)
@@ -1349,6 +1360,7 @@ task.spawn(function()
     local function report(message)
         if WebhookState.kickEnabled ~= true then return end
         if not webhookUrlValid(WebhookState.url) then return end
+        if os.time() < (WebhookState.suppressKickAlertUntil or 0) then return end
         if message ~= "" and message == lastText then return end
         local now = os.time()
         if now - sentAt < 15 then return end
@@ -1377,6 +1389,144 @@ task.spawn(function()
         end)
         table.insert(getgenv().DDSC_Connections, conn)
     end)
+end)
+
+--========================================
+-- ONE PLAYER ONLY
+-- Server harus solo. Kalau ada pemain lain, kirim webhook lalu kick player lokal.
+-- Matikan sebelum eksekusi dengan: getgenv().DDSC_OnePlayerOnly = false
+--========================================
+if getgenv().DDSC_OnePlayerOnly == nil then
+    getgenv().DDSC_OnePlayerOnly = true
+end
+
+local onePlayerKickBusy = false
+local lastOnePlayerKickAt = 0
+
+local function onePlayerOnlyEnabled()
+    return getgenv().DDSC_OnePlayerOnly ~= false
+end
+
+local function getOtherPlayers()
+    local others = {}
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= Player then
+            table.insert(others, other)
+        end
+    end
+    return others
+end
+
+local function sendOnePlayerWebhook(otherPlayers, reason)
+    if WebhookState.kickEnabled == false then return false, "Alert kick nonaktif" end
+    if not webhookUrlValid(WebhookState.url) then return false, "URL webhook belum diisi" end
+
+    local names = {}
+    local ids = {}
+    for _, other in ipairs(otherPlayers) do
+        table.insert(names, tostring(other.Name))
+        table.insert(ids, tostring(other.UserId))
+    end
+
+    local nameText = #names > 0 and table.concat(names, ", ") or "-"
+    if #nameText > 900 then nameText = nameText:sub(1, 897) .. "..." end
+    local idText = #ids > 0 and table.concat(ids, ", ") or "-"
+    if #idText > 900 then idText = idText:sub(1, 897) .. "..." end
+
+    local st = webhookReadStats()
+    return webhookRequest({
+        title = "DDS Courier - One Player Only",
+        description = "Server ini tidak solo. Script mengeluarkan player lokal agar server kembali 1 pemain.",
+        color = 16282737,
+        fields = {
+            { name = "Player lokal", value = Player.Name .. " (" .. tostring(Player.UserId) .. ")", inline = true },
+            { name = "Jumlah player", value = tostring(#Players:GetPlayers()), inline = true },
+            { name = "Alasan", value = tostring(reason or "Pemain lain terdeteksi"), inline = false },
+            { name = "Pemain lain", value = nameText, inline = false },
+            { name = "User ID lain", value = idText, inline = false },
+            { name = "Status terakhir", value = st.running and "Running" or "Paused", inline = true },
+            { name = "Pesanan", value = tostring(st.orders), inline = true },
+            { name = "Place ID", value = tostring(game.PlaceId), inline = true },
+        },
+        footer = { text = "DDS Courier" },
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    }, "oneplayer")
+end
+
+local function kickForNotSolo(reason)
+    if not onePlayerOnlyEnabled() then return end
+    if onePlayerKickBusy then return end
+
+    local others = getOtherPlayers()
+    if #others == 0 then return end
+
+    onePlayerKickBusy = true
+    task.wait(1.5)
+
+    others = getOtherPlayers()
+    if #others == 0 then
+        onePlayerKickBusy = false
+        return
+    end
+
+    local now = os.time()
+    if now - lastOnePlayerKickAt < 10 then
+        onePlayerKickBusy = false
+        return
+    end
+    lastOnePlayerKickAt = now
+
+    local names = {}
+    for _, other in ipairs(others) do
+        table.insert(names, tostring(other.Name))
+    end
+
+    local reasonText = tostring(reason or "Server tidak solo")
+    local message = string.format(
+        "One Player Only: server ini harus 1 pemain. %s. Pemain lain: %s",
+        reasonText,
+        table.concat(names, ", ")
+    )
+    if #message > 200 then message = message:sub(1, 197) .. "..." end
+
+    local sent = sendOnePlayerWebhook(others, reasonText)
+    if sent then
+        WebhookState.suppressKickAlertUntil = os.time() + 12
+    end
+
+    task.wait(0.5)
+    pcall(function()
+        Player:Kick(message)
+    end)
+
+    task.delay(5, function()
+        onePlayerKickBusy = false
+    end)
+end
+
+-- Dicek langsung saat script dieksekusi, bukan saat Auto Courier dinyalakan.
+-- kickForNotSolo menunggu 1.5 detik hanya untuk konfirmasi sebelum kick.
+task.spawn(function()
+    kickForNotSolo("Pemain lain sudah ada saat script dieksekusi")
+end)
+
+local onePlayerAddedConn = Players.PlayerAdded:Connect(function(other)
+    if other == Player then return end
+    task.spawn(function()
+        kickForNotSolo("Pemain lain bergabung: " .. tostring(other.Name))
+    end)
+end)
+table.insert(getgenv().DDSC_Connections, onePlayerAddedConn)
+
+task.spawn(function()
+    local runId = WEBHOOK_RUN_ID
+    while true do
+        task.wait(5)
+        if getgenv().DDSC_WebhookRunId ~= runId then return end
+        if onePlayerOnlyEnabled() and #Players:GetPlayers() > 1 then
+            kickForNotSolo("Server tidak solo")
+        end
+    end
 end)
 
 local function getRejoinQueueFunction()
@@ -3490,11 +3640,13 @@ local function mountDashboard(bridge)
 			bridge.isRunning(),
 			function(on)
 				bridge.setRunning(on)
+				local pending = on and bridge.isPending and bridge.isPending() == true
 				primary.Text = on and "Stop" or "Start"
 				showToast({
-					title = on and "Auto Courier dimulai" or "Auto Courier dijeda",
-					content = on and "Loop kurir sedang berjalan" or "Tekan K atau switch ini untuk berhenti",
-					kind = on and "success" or "info",
+					title = pending and "Menunggu menu utama" or (on and "Auto Courier dimulai" or "Auto Courier dijeda"),
+					content = pending and "Courier mulai otomatis setelah menu utama ditutup"
+						or (on and "Loop kurir sedang berjalan" or "Tekan K atau switch ini untuk berhenti"),
+					kind = pending and "info" or (on and "success" or "info"),
 				})
 			end
 		)
@@ -3762,6 +3914,14 @@ local function mountDashboard(bridge)
 				bridge.setRunning(nextOn)
 				switch.set(nextOn)
 				primary.Text = nextOn and "Stop" or "Start"
+				local pending = nextOn and bridge.isPending and bridge.isPending() == true
+				if pending then
+					showToast({
+						title = "Menunggu menu utama",
+						content = "Courier mulai otomatis setelah menu utama ditutup",
+						kind = "info",
+					})
+				end
 			end,
 		}
 	end
@@ -3886,12 +4046,16 @@ local function mountDashboard(bridge)
 			while page.Parent do
 				local st = bridge.status()
 				local running = st.running == true
-				stateVal.Text = running and "Running" or "Paused"
-				stateVal.TextColor3 = running and C.green or C.muted
-				tintIcon(stateIcon, running and C.green or C.muted)
-				pillValue.Text = running and "Running" or "Paused"
-				pillValue.TextColor3 = running and C.green or C.muted
-				pillDot.BackgroundColor3 = running and C.green or C.muted
+				local pending = st.pending == true
+				local active = running or pending
+				local stateText = pending and "Menunggu" or (running and "Running" or "Paused")
+				local stateColor = pending and C.amber or (running and C.green or C.muted)
+				stateVal.Text = stateText
+				stateVal.TextColor3 = stateColor
+				tintIcon(stateIcon, stateColor)
+				pillValue.Text = stateText
+				pillValue.TextColor3 = stateColor
+				pillDot.BackgroundColor3 = stateColor
 				activityVal.Text = (st.phase and st.phase ~= "") and st.phase or "-"
 				ordersVal.Text = tostring(st.orders or 0)
 				totalVal.Text = formatMoney(st.total)
@@ -3904,8 +4068,8 @@ local function mountDashboard(bridge)
 					local antiNow = bridge.getAntiAFK() == true
 					if antiSwitch.get() ~= antiNow then antiSwitch.set(antiNow) end
 				end
-				if ui.switch.get() ~= running then ui.switch.set(running) end
-				local btn = running and "Stop" or "Start"
+				if ui.switch.get() ~= active then ui.switch.set(active) end
+				local btn = active and "Stop" or "Start"
 				if primary.Text ~= btn then primary.Text = btn end
 				task.wait(0.5)
 			end
@@ -4427,14 +4591,19 @@ local function mountDashboard(bridge)
 end
 
 getgenv().DDSC_OpenUI = mountDashboard({
-    isRunning = function() return isRunningCourier == true end,
+    isRunning = function() return isRunningCourier == true or isStartPending == true end,
+    isPending = function() return isStartPending == true end,
     setRunning = function(on)
         if on then
-            task.spawn(StartCourier)
+            if RequestStartCourier then
+                RequestStartCourier()
+            else
+                task.spawn(StartCourier)
+            end
         else
             task.spawn(StopCourier)
         end
-        return isRunningCourier
+        return isRunningCourier == true or isStartPending == true
     end,
     getAtur = getConfigValue,
     setAtur = setConfigValue,
@@ -4443,6 +4612,7 @@ getgenv().DDSC_OpenUI = mountDashboard({
     status = function()
         return {
             running = isRunningCourier == true,
+            pending = isStartPending == true,
             phase = CourierStatus,
             orders = CourierDelivered,
             total = SessionTotalEarned,
@@ -4491,15 +4661,25 @@ local function ClickButton(button)
     return success
 end
 
-local function waitForMenuAndDeploy(timeout)
+local function waitForMenuAndDeploy(timeout, keepWaiting)
     if not isMainMenuVisible() then return true end
+    local ownsDeploy = false
+    if not menuDeployRunning then
+        menuDeployRunning = true
+        ownsDeploy = true
+    end
+    local function finish(result)
+        if ownsDeploy then menuDeployRunning = false end
+        return result
+    end
     local deadline = tick() + (timeout or 60)
     local attempted = false
     repeat
-        if not isMainMenuVisible() then return true end
+        if keepWaiting and not keepWaiting() then return finish(false) end
+        if not isMainMenuVisible() then return finish(true) end
         local mainMenu = playerGui:FindFirstChild("mainMenuSystem")
         local baseFrame = mainMenu and mainMenu:FindFirstChild("baseFrame")
-        if baseFrame and baseFrame.Visible and not attempted then
+        if baseFrame and baseFrame.Visible and not attempted and ownsDeploy then
             attempted = true
             local applySelect = baseFrame:FindFirstChild("applySelect", true)
             if applySelect then
@@ -4519,7 +4699,43 @@ local function waitForMenuAndDeploy(timeout)
         end
         task.wait(0.5)
     until tick() > deadline
-    return not isMainMenuVisible()
+    return finish(not isMainMenuVisible())
+end
+
+RequestStartCourier = function()
+    if isRunningCourier then return end
+
+    if not isMainMenuVisible() then
+        isStartPending = false
+        startPendingToken = startPendingToken + 1
+        task.spawn(StartCourier)
+        return
+    end
+
+    isStartPending = true
+    startPendingToken = startPendingToken + 1
+    local token = startPendingToken
+    SetStatus("Waiting for main menu...")
+
+    task.spawn(function()
+        while isStartPending and startPendingToken == token and isMainMenuVisible() do
+            waitForMenuAndDeploy(60, function()
+                return isStartPending and startPendingToken == token
+            end)
+        end
+
+        if not isStartPending or startPendingToken ~= token then return end
+        if isMainMenuVisible() then
+            isStartPending = false
+            return
+        end
+
+        isStartPending = false
+        StartCourier()
+        if not isRunningCourier then
+            RequestStartCourier()
+        end
+    end)
 end
 
 task.spawn(function()
