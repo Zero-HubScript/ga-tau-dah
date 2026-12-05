@@ -155,6 +155,18 @@ if REJOIN_SCRIPT_URL == "" then
     warn("[DDS Courier] REJOIN_SCRIPT_URL kosong - auto-exec setelah rejoin tidak akan jalan.")
 end
 
+-- Jeda setelah game loaded sebelum auto-exec. Anti-cheat Adonis butuh waktu
+-- untuk inisialisasi; eksekusi terlalu cepat bisa memicu "detector detected".
+-- Bisa diubah kapan saja sebelum rejoin: getgenv().DDSC_RejoinExecDelay = 15
+local DEFAULT_REJOIN_EXEC_DELAY = 10
+local function getRejoinExecDelay()
+    local configured = tonumber(getgenv().DDSC_RejoinExecDelay)
+    if configured then
+        return math.clamp(configured, 0, 60)
+    end
+    return DEFAULT_REJOIN_EXEC_DELAY
+end
+
 if getgenv().DDSC_Connections then
     for _, conn in ipairs(getgenv().DDSC_Connections) do pcall(function() conn:Disconnect() end) end
     table.clear(getgenv().DDSC_Connections)
@@ -1553,10 +1565,11 @@ local function getRejoinQueueFunction()
 end
 
 local function buildRejoinQueuePayload(url)
+    local execDelay = tostring(getRejoinExecDelay())
     return string.format([[
 task.spawn(function()
     if not game:IsLoaded() then game.Loaded:Wait() end
-    task.wait(1)
+    task.wait(%s)
     if getgenv().__DDSC_QueuedExec == game.JobId then return end
     getgenv().__DDSC_QueuedExec = game.JobId
     local ok, err = pcall(function()
@@ -1571,8 +1584,9 @@ task.spawn(function()
             source = game:HttpGet(fullUrl)
         end
         if type(source) ~= "string" or source == "" then error("HTTP kosong") end
-        if not string.find(source, "DDSC_RejoinNow", 1, true) then
-            warn("[DDS Courier] File GitHub masih versi lama (tanpa rejoin). Upload ulang Courier - DDS.lua yang baru.")
+        if not string.find(source, "getRejoinExecDelay", 1, true)
+            or not string.find(source, "STATS_REJOIN_TTL", 1, true) then
+            warn("[DDS Courier] File GitHub masih versi lama (tanpa delay/stats baru). Upload ulang Courier - DDS.lua yang baru.")
         end
         local chunk = loadstring(source)
         if type(chunk) ~= "function" then error("loadstring gagal") end
@@ -1583,7 +1597,7 @@ task.spawn(function()
         warn("[DDS Courier] auto-exec setelah rejoin gagal: " .. tostring(err))
     end
 end)
-]], url)
+]], execDelay, url)
 end
 
 local function queueRejoinAutoExec()
@@ -1615,8 +1629,8 @@ local function queueRejoinAutoExec()
             return false
         end
         local wrapped = string.format(
-            "task.spawn(function() if not game:IsLoaded() then game.Loaded:Wait() end; task.wait(1); local f=loadstring(%q); if f then f() end end)",
-            source
+            "task.spawn(function() if not game:IsLoaded() then game.Loaded:Wait() end; task.wait(%s); local f=loadstring(%q); if f then f() end end)",
+            tostring(getRejoinExecDelay()), source
         )
         ok, err = pcall(queueFn, wrapped)
     end
